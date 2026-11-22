@@ -7,15 +7,13 @@
 | 機器 | 從這台怎麼連 | 備註 |
 |---|---|---|
 | Mac mini（`AudideMac-mini`） | 本機或 `audimacmini`（tailscale） | |
-| MacBook Pro（`MacBook-Pro-6`，使用者 `audi`） | `ssh macbookpro` | SSH 進去讀不到鑰匙圈，`gh` 會變匿名（60 次） |
+| MacBook Pro（`MacBook-Pro-6`，使用者 `audi`） | `ssh macbookpro` | |
 | ubuntu | `ssh ubuntu` | cron 每 5 分鐘寫 `~/.local/state/gh-rate.log` |
-
-遠端登入 shell 可能是 fish：指令一律包 `bash -s`／`bash -c`，macOS 要補 `PATH=/opt/homebrew/bin:$PATH`。
 
 ## 驗證
 
 - push 前跑 `bash scripts/check.sh`（要比對 version 有沒有調就加 `BASE=origin/main`；它只比對已 commit 的改動，先 commit 再跑），全綠才推；CI（`.github/workflows/ci.yml`）在 push／PR 跑同一支，每週一另用最新版 Claude Code 跑一次。它包含：marketplace 與每個 plugin 的 `claude plugin validate --strict`、每個 mod 的 `claude plugin test`、官方 strict tsconfig 的 `tsc`、`gh-quota/tests/*.sh`（hook 案例與 gh-wait 假 gh 測試）、shellcheck、manifest 一致性、產生檔沒進 git、改了 plugin 的 version 有變大。
-- 型別檢查用 repo 裡的 `ci/types/claude-code.d.ts`（`.claude-plugin/types/` 只有 engine 載入時才寫、而且 gitignore，CI 拿不到）。升 Claude Code 後跑 `scripts/sync-types.sh` 同步型別檔和 `ci/claude-version`。`ci/tsc-baseline` 記某個 mod 還沒清掉的舊錯數（目前全清，檔案是空的）：只准變少，修掉就把數字改小。
+- 型別檢查用 repo 裡的 `ci/types/claude-code.d.ts`（`.claude-plugin/types/` 只有 engine 載入時才寫、而且 gitignore，CI 拿不到）。升 Claude Code 後跑 `scripts/sync-types.sh` 同步型別檔和 `ci/claude-version`。`ci/tsc-baseline` 記某個 mod 還沒清掉的舊錯數：只准變少，修掉就把數字改小。
 - 新增 mod：資料夾裡有 `.claude-plugin/plugin.json` 就會被 check.sh 撿到，`hooks/hooks.json` 有 `modules` 就當 mod 跑 test 和 tsc；`plugin.json` 要有 `author`，不然 `--strict` 不過。
 - 測試環境沒有 `setTimeout`。要測計時器的多個週期用 `claude-code/testing` 的 `mock.clock(on)` 再 `advance`；只測啟動時那次，就自己 `on('clock.every', …)` 回 `{ deny }`。
 - `gh-quota`：改 `gh-quota-guard.py` 前先在 `hooktest.sh` 加案例（可寫 `DENY:<理由片段>` 斷言理由）；改 `bin/gh-wait` 前先在 `gh-wait-test.sh` 加案例；改 `bin/gh-trace`／`gh-trace-shim.sh` 前先在 `gh-trace-test.sh` 加案例（測試不碰真的 brew 與家目錄，PATH 只放暫存目錄：CI runner 的 `/usr/bin` 有真的 gh）。gh-wait／gh-trace 行為有變，合併前對真的 GitHub 跑一次唯讀實測（已完成的 PR、commit、失敗的 run）：假 gh 測不出 `gh api` 拒印含控制碼的 log、真實 job log 尾巴是收尾雜訊這類事。
@@ -25,14 +23,13 @@
 ## 發版與部署
 
 1. 行為有變就把 `plugin.json` 的 `version` 修訂號加一（0.2.6 → 0.2.7），新增功能也一樣，不自己跳次版號（只加測試不用調）。
-2. commit 訊息用繁體中文，格式 `<plugin> <版本>：<改了什麼>`，push 到 `main`。
+2. commit 訊息格式 `<plugin> <版本>：<改了什麼>`，push 到 `main`。
 3. 三台：`git -C ~/mods pull -q --ff-only && claude plugin update <name>@audi-mods`；新增 plugin 用 `claude plugin install <name>@audi-mods`。開著的 session 要 `/reload-plugins`。upall 也會 pull。
 
 ## 坑
 
 - 這裡的 `gh-quota` hook 會擋你自己的指令：只要指令文字（含引號內）出現 `gh run watch` 等字樣就會擋。測試資料寫成檔案再餵，或直接跑 `hooktest.sh`。
 - 輸入框下方那行（`PromptHint`）排在模式標籤（bypass permissions、auto mode）右邊，不是整行；多列的東西放那裡會擠在標籤旁。整行寬的只有上方的 `AbovePrompt`。
-- `scripts/*.sh` 裡變數後面緊接中文要寫 `${var}`：bash 會把 `$have（` 的全形字元讀進變數名，報 unbound variable，shellcheck 抓不到。
 - 同名 plugin 若也放在 `~/.claude/skills/<name>`，會被 `audi-mods` 版蓋掉；不要再用 skills 資料夾裝這裡的 plugin。
 
 ## 監控資料
