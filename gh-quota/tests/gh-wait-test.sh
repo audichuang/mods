@@ -936,6 +936,23 @@ resp 2 '200 OK' "$RUNS_OK"
 resp 3 '200 OK' "$SUITES_DONE"
 gw 20 pr 5 -R o/r -i 1
 check "pr: the start line names the repo" 0 'stderr-has=gh-wait: PR #5 on o/r (from -R)'
+
+fresh
+resp 1 '200 OK' '{"head":{"sha":"old111","ref":""}}'
+resp 2 '200 OK' '{"check_runs":[{"name":"ci","status":"completed","conclusion":"cancelled"},{"name":"gate","status":"completed","conclusion":"failure"}]}'
+resp 3 '200 OK' '{"head":{"sha":"new222","ref":""}}'
+resp 4 '200 OK' "$RUNS_OK"
+resp 5 '200 OK' "$SUITES_DONE"
+gw 20 pr 5 -R o/r -i 1
+check "pr: a cancelled run of a replaced head follows the new head" 0 'stdout-has=PR head moved from old111 to new222' \
+    argv-has=repos/o/r/commits/new222/check-runs stdout-has=ok calls=5
+
+fresh
+resp 1 '200 OK' '{"head":{"sha":"abc123","ref":""}}'
+resp 2 '200 OK' '{"check_runs":[{"name":"ci","status":"completed","conclusion":"cancelled"}]}'
+resp 3 '200 OK' '{"head":{"sha":"abc123","ref":""}}'
+gw 20 pr 5 -R o/r -i 1
+check "pr: a cancelled run on the current head is a failure" 1 stdout-has=fail:ci stdout-lacks='PR head moved'
 fresh
 resp 1 '404 Not Found' '{"message":"Not Found"}'
 echo 'gh: Not Found (HTTP 404)' > "$S/1.err"; echo 1 > "$S/1.rc"

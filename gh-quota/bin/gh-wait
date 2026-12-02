@@ -733,6 +733,19 @@ while :; do
                     exit 0 ;;
 
                 fail:*)
+                    # pr: a newer push cancels the run of the head it replaces, so a failure with
+                    # cancelled checks may belong to an old head. Ask once; follow the PR if it moved.
+                    if [ "$kind" = pr ] && [ -z "$workflow_path" ] \
+                        && jq -e 'any(.check_runs[]?; .conclusion == "cancelled")' <<<"$body" >/dev/null; then
+                        fail_body=$body old_sha=$sha head_etag=''
+                        head_read
+                        if [ "$sha" != "$old_sha" ]; then
+                            echo "$(date +%H:%M:%S) PR head moved from ${old_sha:0:7} to ${sha:0:7}: the cancelled run was replaced, waiting for ${sha:0:7}"
+                            path="repos/$repo/commits/$sha/check-runs?per_page=100" etag='' last=''
+                            continue
+                        fi
+                        body=$fail_body
+                    fi
                     print_urls || exit 2
                     if [ "$kind" = run ]; then
                         jq -r '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
