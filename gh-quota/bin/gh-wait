@@ -4,7 +4,7 @@
 # the 5000/hr limit, so only actual state changes cost a request.
 #
 #   gh-wait [-C dir] [-R owner/repo] [-i seconds] [-t timeout-minutes] [--workflow file-or-name]
-#   gh-wait run <run-id> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--log-lines N]
+#   gh-wait run <run-id> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--log-lines N] [--rerun]
 #   gh-wait pr  <number> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--sha commit] [-C dir] [--workflow file-or-name]
 #   gh-wait commit <sha> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--workflow file-or-name]
 #   gh-wait tag <name> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--workflow file-or-name]
@@ -36,6 +36,9 @@
 # then follows all matching runs, filtering known branches and PR events. Re-list
 # once after the first completion to include late runs; later arrivals are not tracked.
 # For reruns, the latest observed attempt of each run ID decides its result.
+# run --rerun reads the run's attempt, runs `gh run rerun <id> --failed` itself, and counts only a
+# newer attempt: right after a rerun GitHub still serves the old attempt, already failed. A failed
+# rerun request exits 2 and is not retried (it is a write).
 # Completion prints run URLs or failing check URLs.
 # -C dir applies to every git lookup (also in pr mode). Auto mode selects a pushed
 # branch's open PR, or the HEAD commit when there is no PR or HEAD is detached.
@@ -62,9 +65,10 @@ on_exit() {
 }
 trap on_exit EXIT
 usage() { sed -n 's/^#   //p' "$0" >&2; exit 2; }
-kind=auto target='' repo='' interval=15 timeout=120 want='' dir=. workflow='' log_lines=40 ignore_count=0 auto_guess=0 head_etag=''
+kind=auto target='' repo='' interval=15 timeout=120 want='' dir=. workflow='' log_lines=40 ignore_count=0 auto_guess=0 head_etag='' rerun=0
 ignore_globs=()
 while [ $# -gt 0 ]; do
+    if [ "$1" = --rerun ]; then rerun=1; shift; continue; fi
     [ $# -ge 2 ] || usage
     case $1 in
         run|pr|commit|tag)
@@ -85,6 +89,7 @@ done
 [[ $log_lines =~ ^(0|[1-9][0-9]*)$ ]] || usage
 [ -z "$want" ] || [ "$kind" = pr ] || usage
 [ -z "$workflow" ] || [ "$kind" != run ] || usage
+[ "$rerun" = 0 ] || [ "$kind" = run ] || usage
 if [ "$kind" = tag ] && [ -z "$workflow" ]; then
     echo 'gh-wait: tag needs --workflow <file>: without it the green CI of the same commit pushed earlier to a branch ends the wait before the tag workflow runs.' >&2
     usage
@@ -303,6 +308,16 @@ case $kind in
         result_url="https://github.com/$repo/actions/runs/$target"
         # done: completed; ok: conclusion is success
         jq_state='if .status == "completed" then (if .conclusion == "success" then "ok" else "fail:" + .conclusion end) else "wait:" + .status end'
+        if [ "$rerun" = 1 ]; then
+            read_api "$path" "run $target"
+            workflow_attempt=$(jq -r '.run_attempt // 1' <<<"$body") || exit 2
+            echo "gh-wait: run $target on $repo is at attempt $workflow_attempt; rerunning its failed jobs" >&2
+            if ! rerun_out=$(gh run rerun "$target" --failed -R "$repo" 2>&1); then
+                echo "gh-wait: gh run rerun $target failed: $rerun_out" >&2
+                exit 2
+            fi
+            workflow_attempt=$((workflow_attempt + 1))
+        fi
         ;;
     pr)
         result_url="https://github.com/$repo/pull/$target/checks"
@@ -694,7 +709,7 @@ while :; do
                     body=$(printf '%s\n' "$kept" "$body" | jq -cs '.[0] as $checks | .[1] | .check_runs = $checks') || exit 2
                 fi
                 state=$(jq -r "$jq_state" <<<"$body") || exit 2
-                if [ "$kind" = run ] && [ -n "$workflow_path" ]; then
+                if [ "$kind" = run ] && { [ -n "$workflow_path" ] || [ "$rerun" = 1 ]; }; then
                     attempt=$(jq -r '.run_attempt // 1' <<<"$body") || exit 2
                     if [ "$attempt" -lt "$workflow_attempt" ]; then state="wait:run attempt $workflow_attempt"; fi
                 fi

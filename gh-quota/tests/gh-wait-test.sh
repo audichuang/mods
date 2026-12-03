@@ -27,6 +27,11 @@ chmod +x "$GH_WAIT_SSH"
 cat > "$T/bin/gh" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$GHS/argv"
+# gh run rerun answers from rerun.err/rerun.rc and takes no numbered answer.
+if [ "$1 $2" = 'run rerun' ]; then
+    [ -e "$GHS/rerun.err" ] && cat "$GHS/rerun.err" >&2
+    exit "$(cat "$GHS/rerun.rc" 2>/dev/null || echo 0)"
+fi
 allow_escapes=0
 for arg in "$@"; do [ "$arg" != --allow-escape-sequences ] || allow_escapes=1; done
 for arg in "$@"; do
@@ -567,6 +572,42 @@ resp 3 '200 OK' '{"workflow_runs":[{"id":111,"run_attempt":2}]}'
 resp 4 '200 OK' '{"status":"completed","conclusion":"success","run_attempt":2}'
 gw 10 commit "$CHECK_SHA" -R o/r --workflow ci.yml --log-lines 0 -i 1
 check "G4: re-list follows a newer rerun attempt of the same run" 0 stdout-has=ok calls=6
+
+# RR: --rerun reads the current attempt, reruns the failed jobs itself, and only counts a newer
+# attempt (2026-12-03: right after `gh run rerun`, GitHub still served the old failed attempt).
+RR_OLD='{"status":"completed","conclusion":"failure","run_attempt":1}'
+fresh
+resp 1 '200 OK' "$RR_OLD"
+resp 2 '200 OK' "$RR_OLD"
+resp 3 '200 OK' '{"status":"queued","conclusion":null,"run_attempt":2}'
+resp 4 '200 OK' '{"status":"completed","conclusion":"success","run_attempt":2}'
+gw 20 run 7 -R o/r -i 1 --rerun
+check "RR: --rerun ignores the old failed attempt and reports the new one" 0 \
+    'stdout-has=wait:run attempt 2' 'stdout-has=wait:queued' 'stdout-lacks=failed job' \
+    'argv-has=run rerun 7 --failed -R o/r' 'stderr-has=attempt 1' \
+    'last=RESULT: success https://github.com/o/r/actions/runs/7'
+[ "$(sed -n 1p "$S/argv")" = 'api -i repos/o/r/actions/runs/7' ] && [ "$(sed -n 2p "$S/argv")" = 'run rerun 7 --failed -R o/r' ] \
+    || { echo "FAIL RR: the attempt is read before the rerun: $(head -2 "$S/argv" | tr '\n' '|')"; fail=1; }
+fresh
+resp 1 '200 OK' "$RR_OLD"
+resp 2 '200 OK' '{"status":"completed","conclusion":"failure","run_attempt":2}'
+jobs_resp 1 '{"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"failure"}]}'
+gw 20 --rerun run 7 -R o/r -i 1 --log-lines 0
+check "RR: a failed new attempt is a failure" 1 'stdout-has=failed jobs: build (failure)' \
+    'stdout-lacks=wait:run attempt' 'last=RESULT: failure https://github.com/o/r/actions/runs/7'
+fresh
+resp 1 '200 OK' "$RR_OLD"
+echo 'run 7 cannot be rerun; its workflow file may be broken' > "$S/rerun.err"
+echo 1 > "$S/rerun.rc"
+gw 20 run 7 --rerun -R o/r -i 1
+check "RR: a failed rerun request exits 2 without polling" 2 'stderr-has=cannot be rerun' calls=2 \
+    'last=RESULT: error https://github.com/o/r/actions/runs/7'
+for rr_args in 'pr 4 -R o/r --rerun' 'commit abc123 -R o/r --rerun' '--rerun' 'run 7 -R o/r --rerun --workflow ci.yml'; do
+    fresh
+    # shellcheck disable=SC2086 # Each case is a word list.
+    gw 10 $rr_args
+    check "RR: --rerun only works in run mode ($rr_args)" 2 calls=0 'last=RESULT: error -'
+done
 
 # G2: a completed suite cannot create more jobs, even with a stale ignored check.
 fresh

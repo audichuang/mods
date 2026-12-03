@@ -22,6 +22,7 @@ gh-wait --ignore 'windows-*'           # 已知會掛或卡住的 check 不算�
 
 ```bash
 gh-wait run <run-id> -R owner/repo     # 等一個 workflow run
+gh-wait run <run-id> -R owner/repo --rerun   # 重跑這個 run 失敗的 job 並等新的那一輪
 gh-wait pr <number> -R owner/repo      # 等 PR head commit 的所有 checks
 gh-wait commit <sha> -R owner/repo     # 等一個 commit 的所有 checks（run 還沒建出來也會等；短 sha 可以）
 gh-wait tag <tag> -R owner/repo --workflow release.yml   # 等 tag push 觸發的 release run
@@ -42,6 +43,7 @@ gh-wait tag <tag> -R owner/repo --workflow release.yml   # 等 tag push 觸發�
 - push 完馬上等 PR：GitHub 可能還回報舊的 head commit，它的 checks 早就跑完了，會讀到舊結果。在 PR 分支的 checkout 裡跑，分支有 upstream 或 pushRemote 指向 PR 的 head repo（`git push -u` 過），且 HEAD 已經 push 時，`gh-wait pr` 會自己等 PR head 變成 HEAD，最多 2 分鐘，等不到（例如 PR 已被 Update branch 推得更新）就改看 PR 當下的 head，並在 stderr 註明。其他情況（不在那個 checkout、push 時沒加 `-u`）帶 `--sha <剛推的 commit>`，它會一直等到 PR head 變成那個 commit 或逾時。不要用 `sleep` 墊時間。
 
 - 同一個 commit 重跑過 CI（例如把 PR 先關再開）時，舊那輪失敗的 check suite 還掛在這個 commit 上，`gh-wait pr` 會把它算進去而回報失敗。先查新那輪的 run id,改用 `gh-wait run <新 run id>` 等。
+- 重跑失敗的 job 不要自己跑 `gh run rerun` 再接 `gh-wait run`：GitHub 幾秒內還回報上一輪的失敗，gh-wait 會立刻回 1。改用 `gh-wait run <run-id> -R owner/repo --rerun`，它自己送出重跑、只認新的那一輪；重跑請求被拒（例如 run 還沒跑完）就回 2，不會重送。
 
 - 結束碼：0 成功、1 失敗（`pr` 印出失敗的 check，`run` 印出失敗的 job）、2 參數錯誤、API 錯誤或逾時（stderr 會寫是哪一種，並附上 gh 自己的錯誤訊息）。
 - stdout 最後一行一定是 `RESULT: success|failure|error <網址>`：`run` 是 run 的網址，`pr` 是 PR 的 checks 頁，`commit`／`tag`（含 `--workflow`）是該 commit 的 checks 頁，還不知道目標時是 `-`。跟結束碼一致（0／1／2），被砍掉也印 `error`，不會印 `success`。讀結果看這行就好，不必另外拿結束碼。
