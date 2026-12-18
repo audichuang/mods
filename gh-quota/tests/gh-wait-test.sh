@@ -131,6 +131,8 @@ CHECK_SHA=abc1230000000000000000000000000000000000
 RUN_WAIT='{"status":"in_progress","conclusion":null}'
 RUN_OK='{"status":"completed","conclusion":"success"}'
 RUNS_OK='{"check_runs":[{"name":"lint","status":"completed","conclusion":"success"}]}'
+WORKFLOWS='{"total_count":1,"workflows":[{"name":"CI"}]}'
+NO_WORKFLOWS='{"total_count":0,"workflows":[]}'
 SUITES_RUNNING='{"check_suites":[{"app":{"name":"GitHub Actions"},"status":"in_progress","latest_check_runs_count":1}]}'
 SUITES_DONE='{"check_suites":[{"app":{"name":"GitHub Actions"},"status":"completed","conclusion":"success","latest_check_runs_count":2}]}'
 
@@ -963,13 +965,14 @@ check "run: failure lists failed jobs" 1 stdout-has=fail:failure 'stdout-has=fai
 fresh
 resp 1 '200 OK' '{"head":{"sha":"abc123","ref":""}}'
 resp 2 '200 OK' '{"total_count":0,"check_runs":[]}' 'ETag: "e1"'
-resp 3 '200 OK' '{"check_runs":[{"name":"ci","status":"in_progress","conclusion":null},{"name":"lint","status":"completed","conclusion":"success"}]}' 'ETag: "e2"'
-resp 4 '200 OK' '{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"},{"name":"lint","status":"completed","conclusion":"skipped"}]}'
-resp 5 '200 OK' "$SUITES_DONE"
+resp 3 '200 OK' "$WORKFLOWS"
+resp 4 '200 OK' '{"check_runs":[{"name":"ci","status":"in_progress","conclusion":null},{"name":"lint","status":"completed","conclusion":"success"}]}' 'ETag: "e2"'
+resp 5 '200 OK' '{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"},{"name":"lint","status":"completed","conclusion":"skipped"}]}'
+resp 6 '200 OK' "$SUITES_DONE"
 gw 20 pr 5 -R o/r -i 1
 check "pr: no checks, running, ok" 0 'stdout-has=wait:no checks yet' 'stdout-has=wait:1 running (ci)' stdout-has=ok \
     argv-has=repos/o/r/pulls/5 argv-has=repos/o/r/commits/abc123/check-runs 'argv-has=If-None-Match: "e1"' \
-    argv-has=repos/o/r/commits/abc123/check-suites calls=5
+    argv-has=repos/o/r/commits/abc123/check-suites calls=6
 
 fresh
 resp 1 '200 OK' '{"head":{"sha":"abc123","ref":""}}'
@@ -1078,11 +1081,13 @@ check "pr: failure names the check" 1 stdout-has=fail:lint calls=2
 # A push without a PR (straight to main): wait for the checks of that commit, appearing or not.
 fresh
 resp 1 '200 OK' '{"total_count":0,"check_runs":[]}' 'ETag: "e1"'
-resp 2 '200 OK' "$RUNS_OK" 'ETag: "e2"'
-resp 3 '200 OK' "$SUITES_DONE"
-gw 20 commit "$CHECK_SHA" -R o/r -i 1
-check "commit: waits for its checks to appear and pass" 0 'stdout-has=wait:no checks yet' stdout-has=ok \
-    "argv-has=repos/o/r/commits/$CHECK_SHA/check-runs" argv-lacks=pulls calls=3
+resp 2 '200 OK' "$WORKFLOWS"
+resp 3 '304 Not Modified' ''
+resp 4 '200 OK' "$RUNS_OK" 'ETag: "e2"'
+resp 5 '200 OK' "$SUITES_DONE"
+GH_WAIT_NOWORKFLOWS=0 gw 20 commit "$CHECK_SHA" -R o/r -i 1
+check "commit: a repo with workflows waits past the no-workflow grace" 0 'stdout-has=wait:no checks yet' stdout-has=ok \
+    "argv-has=repos/o/r/commits/$CHECK_SHA/check-runs" argv-has=repos/o/r/actions/workflows argv-lacks=pulls calls=5
 
 # Quota used up when reading the PR head: wait for the reset like every later request.
 fresh
@@ -1339,31 +1344,81 @@ gw 20 commit abc12 -C "$PF" -i 1
 check "FK: the push remote repo is printed before a failed lookup" 2 \
     'stderr-has=on me/project (from push remote fork)' 'stderr-has=HTTP 422' calls=1
 
-# NC: no check runs and no Actions suite for GH_WAIT_NOCHECKS minutes is a wrong repo, not a slow CI.
+# A repo without Actions can still get check runs from other GitHub Apps.
+fresh
+resp 1 '200 OK' '{"check_runs":[]}' 'ETag: "checks"'
+resp 2 '200 OK' "$NO_WORKFLOWS" 'ETag: "workflows"'
+resp 3 '304 Not Modified' ''
+started=$SECONDS
+# The default 15s poll interval exceeds the scaled grace.
+gw 8 commit "$CHECK_SHA" -R o/r
+check "NC: no workflows and no checks stops after one scaled minute" 2 \
+    'stderr-has=o/r has no Actions workflows' 'stderr-has=no checks for abc1230' 'stderr-has=nothing to wait for' \
+    'argv-has=If-None-Match: "checks" repos/o/r/commits/' argv-lacks=check-suites \
+    "last=RESULT: error https://github.com/o/r/commit/$CHECK_SHA/checks"
+[ $((SECONDS - started)) -ge "$GH_WAIT_MINUTE" ] || { echo 'FAIL NC: grace was skipped'; fail=1; }
+[ "$(grep -c 'repos/o/r/actions/workflows' "$S/argv")" = 1 ] || { echo 'FAIL NC: expected one workflow lookup'; fail=1; }
+
+fresh
+resp 1 '200 OK' '{"head":{"sha":"abc123","ref":""}}'
+resp 2 '200 OK' '{"check_runs":[]}'
+resp 3 '200 OK' "$NO_WORKFLOWS"
+resp 4 '200 OK' '{"check_runs":[{"name":"Vercel","status":"in_progress"}]}' 'ETag: "running"'
+resp 5 '304 Not Modified' ''
+resp 6 '200 OK' '{"check_runs":[{"name":"Vercel","status":"completed","conclusion":"success"}]}'
+resp 7 '200 OK' '{"check_suites":[{"app":{"slug":"vercel"},"status":"completed","conclusion":"success","latest_check_runs_count":1}]}'
+gw 10 pr 5 -R o/r -i 1
+check "NC: PR follows a third-party check beyond the grace" 0 'stdout-has=wait:1 running (Vercel)' \
+    argv-has=repos/o/r/actions/workflows 'last=RESULT: success https://github.com/o/r/pull/5/checks' calls=7
+
+fresh
+resp 1 '200 OK' '{"head":{"sha":"abc123","ref":""}}'
+resp 2 '200 OK' '{"check_runs":[]}'
+resp 3 '200 OK' "$NO_WORKFLOWS"
+GH_WAIT_NOWORKFLOWS=0 gw 8 pr 5 -R o/r -i 1
+check "NC: the no-workflow grace can be disabled" 2 'stderr-has=no checks for abc123' \
+    'last=RESULT: error https://github.com/o/r/pull/5/checks' calls=3
+
+# Checks can be readable even when the token has no Actions permission.
+fresh
+resp 1 '200 OK' '{"check_runs":[]}'
+resp 2 '403 Forbidden' '{"message":"Resource not accessible by integration"}'
+resp 3 '200 OK' '{"check_runs":[]}'
+resp 4 '200 OK' "$RUNS_OK"
+resp 5 '200 OK' "$SUITES_DONE"
+GH_WAIT_NOWORKFLOWS=0 gw 8 commit "$CHECK_SHA" -R o/r -i 1
+check "NC: an unreadable workflow list keeps the normal wait" 0 stdout-has=ok \
+    argv-has=repos/o/r/actions/workflows calls=5
+[ "$(grep -c 'repos/o/r/actions/workflows' "$S/argv")" = 1 ] || { echo 'FAIL NC: retried workflow lookup'; fail=1; }
+
+# NC: even in a repo with workflows, a fork's CI may run elsewhere.
 THIRD_PARTY='{"check_suites":[{"app":{"slug":"vercel","name":"Vercel"},"status":"queued","latest_check_runs_count":0}]}'
 SUITES_QUEUED='{"check_suites":[{"app":{"slug":"github-actions","name":"GitHub Actions"},"status":"queued","latest_check_runs_count":0}]}'
 fresh
 resp 1 '200 OK' '{"check_runs":[]}'
-resp 2 '200 OK' "$THIRD_PARTY"
+resp 2 '200 OK' "$WORKFLOWS"
+resp 3 '200 OK' "$THIRD_PARTY"
 GH_WAIT_NOCHECKS=0 gw 20 commit "$CHECK_SHA" -R o/r -i 1
 check "NC: no checks and no Actions suite stops with a hint" 2 \
-    'stderr-has=no checks on o/r' 'stderr-has=-R owner/repo' calls=2
+    'stderr-has=no checks on o/r' 'stderr-has=-R owner/repo' calls=3
 
 fresh
 resp 1 '200 OK' '{"check_runs":[]}'
-resp 2 '200 OK' "$SUITES_QUEUED"
-resp 3 '200 OK' "$RUNS_OK"
-resp 4 '200 OK' "$SUITES_DONE"
+resp 2 '200 OK' "$WORKFLOWS"
+resp 3 '200 OK' "$SUITES_QUEUED"
+resp 4 '200 OK' "$RUNS_OK"
+resp 5 '200 OK' "$SUITES_DONE"
 GH_WAIT_NOCHECKS=0 gw 20 commit "$CHECK_SHA" -R o/r -i 1
-check "NC: a queued Actions suite keeps waiting" 0 stdout-has=ok calls=4
+check "NC: a queued Actions suite keeps waiting" 0 stdout-has=ok calls=5
 
 # A completed Actions suite with no check runs is not pending: it must not reset the clock forever.
 SUITES_COMPLETED_EMPTY='{"check_suites":[{"app":{"slug":"github-actions","name":"GitHub Actions"},"status":"completed","conclusion":"success","latest_check_runs_count":0}]}'
 fresh
 resp 1 '200 OK' '{"check_runs":[]}'
-resp 2 '200 OK' "$SUITES_COMPLETED_EMPTY"
+resp 2 '200 OK' "$WORKFLOWS"
+resp 3 '200 OK' "$SUITES_COMPLETED_EMPTY"
 GH_WAIT_NOCHECKS=0 gw 8 commit "$CHECK_SHA" -R o/r -i 1
-check "NC: a completed Actions suite with no runs is not pending" 2 'stderr-has=no checks on o/r' calls=2
+check "NC: a completed Actions suite with no runs is not pending" 2 'stderr-has=no checks on o/r' calls=3
 
 fresh
 resp 1 '200 OK' '{"workflow_runs":[]}'

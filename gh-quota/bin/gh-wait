@@ -26,8 +26,10 @@
 # tag is commit for the commit a tag points to and requires --workflow: it follows only the runs the
 # tag push started (head_branch = the tag), not a branch push of the same commit, whose green CI
 # would otherwise end the wait before the tag's workflow exists.
-# No check runs and no queued or running Actions suite for GH_WAIT_NOCHECKS minutes (default 10),
-# or no run of --workflow for that long, exits 2: the commit's CI runs in another repo.
+# Without --workflow, commit and pr in a repo with no Actions workflows give other GitHub
+# Apps GH_WAIT_NOWORKFLOWS minutes (default 1) to post checks before exiting 2.
+# Otherwise, no checks and no pending Actions suite, or no run of --workflow, exits 2
+# after GH_WAIT_NOCHECKS minutes (default 10).
 #
 # Exit: 0 success, 1 finished but failed, 2 usage/API error or timeout (default 120 min).
 # The last stdout line is always `RESULT: success|failure|error <url or target>`: the run's URL,
@@ -118,7 +120,8 @@ rate_wait() {
     echo "$(date +%H:%M:%S) rate limit used up, waiting ${pause}s for the reset" >&2
     sleep $pause
 }
-# read_api <path> <label>: startup requests use the same error policy as polling.
+# read_api <path> <label> [etag] [optional]: optional reads get one attempt and may fail
+# without stopping the wait (a token with Checks access may lack Actions access).
 read_api() {
     local tries=0 rc err conditional=${3:-}
     while :; do
@@ -132,6 +135,7 @@ read_api() {
             body=$(awk 'f; /^\r?$/ {f=1}' <<<"$resp")
             return
         fi
+        [ "${4:-}" != optional ] || return 1
         rate_wait && continue
         if [[ $code =~ ^(401|404|422)$ ]] || { [ -z "$code" ] && { [ $rc -eq 4 ] || grep -qiE 'gh auth login|not logged in' "$errf"; }; }; then
             echo "$(date +%H:%M:%S) ${code:+HTTP $code }reading $2: ${err:-gh exited $rc}" >&2
@@ -668,6 +672,7 @@ actions_pending() {
     jq -e 'any(.check_suites[]?; .status != "completed" and (.app.slug == "github-actions" or .app.name == "GitHub Actions"))' <<<"$body" >/dev/null
 }
 nochecks_limit=$(( ${GH_WAIT_NOCHECKS:-10} * ${GH_WAIT_MINUTE:-60} )) nochecks_since=$SECONDS
+no_workflows=''
 etag='' last='' errors=0 suite_errors=0 changed=$SECONDS beat=$SECONDS
 while :; do
     if [ $SECONDS -ge $deadline ]; then
@@ -787,10 +792,25 @@ while :; do
             continue
             ;;
     esac
+    sleep_for=$interval
     # Nothing at all for this commit on $repo: a wrong repo (a fork's commit asked of the upstream
     # answers 200 with no check runs) would otherwise wait until -t.
     if [ "$kind" != run ] && { [ "$last" = 'wait:no checks yet' ] || [[ $last == 'wait:no runs yet for '* ]]; }; then
-        if [ $((SECONDS - nochecks_since)) -ge "$nochecks_limit" ]; then
+        if [ "$last" = 'wait:no checks yet' ] && [ -z "$no_workflows" ]; then
+            no_workflows=0
+            if read_api "repos/$repo/actions/workflows?per_page=1" 'workflows' '' optional \
+                && jq -e '.total_count == 0' <<<"$body" >/dev/null; then
+                no_workflows=1
+            fi
+        fi
+        if [ "$no_workflows" = 1 ]; then
+            remaining=$(( ${GH_WAIT_NOWORKFLOWS:-1} * ${GH_WAIT_MINUTE:-60} - (SECONDS - changed) ))
+            if [ "$remaining" -le 0 ]; then
+                echo "$(date +%H:%M:%S) gh-wait: $repo has no Actions workflows and no checks for ${sha:0:7}. There is nothing to wait for." >&2
+                exit 2
+            fi
+            [ "$remaining" -ge "$interval" ] || sleep_for=$remaining
+        elif [ $((SECONDS - nochecks_since)) -ge "$nochecks_limit" ]; then
             if [ "$last" = 'wait:no checks yet' ] && actions_pending; then
                 nochecks_since=$SECONDS
             else
@@ -811,5 +831,5 @@ while :; do
         echo "$(date +%H:%M:%S) unchanged for $(((SECONDS - changed) / 60)) min: $last"
         beat=$SECONDS
     fi
-    sleep "$interval"
+    sleep "$sleep_for"
 done
