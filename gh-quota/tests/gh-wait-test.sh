@@ -71,6 +71,13 @@ done
 if [[ $* == *actions/runs/*/jobs?* ]]; then
     j=$(( $(cat "$GHS/j" 2>/dev/null || echo 0) + 1 )); echo "$j" > "$GHS/j"
     while [ "$j" -gt 1 ] && [ ! -e "$GHS/jobs.$j.out" ] && [ ! -e "$GHS/jobs.$j.rc" ]; do j=$((j - 1)); done
+    # A conditional jobs request (-i) gets HTTP framing with an ETag per answer; jobs.N.304 answers 304.
+    if [ "$2" = -i ]; then
+        if [ -e "$GHS/jobs.$j.304" ]; then printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 0; fi
+        # A two-line answer is two pages: the first carries a next link.
+        link=''; [ "$(wc -l < "$GHS/jobs.$j.out" 2>/dev/null || echo 0)" -lt 2 ] || link='Link: <next>; rel="next"\r\n'
+        [ -e "$GHS/jobs.$j.rc" ] || printf "HTTP/2.0 200 OK\r\nETag: \"j%s\"\r\n${link}\r\n" "$j"
+    fi
     if [ -e "$GHS/jobs.$j.out" ]; then cat "$GHS/jobs.$j.out"; else echo '{"jobs":[]}'; fi
     [ -e "$GHS/jobs.$j.err" ] && cat "$GHS/jobs.$j.err" >&2
     exit "$(cat "$GHS/jobs.$j.rc" 2>/dev/null || echo 0)"
@@ -618,6 +625,65 @@ resp 2 '200 OK' '{"check_suites":[{"id":5,"status":"completed","conclusion":"fai
 gw 10 commit "$CHECK_SHA" -R o/r -i 1 -t 1 --ignore flaky
 check "G2: completed all-ignored failed suite needs no check catch-up" 0 stdout-has=ok calls=2
 
+# FF: a failed check or job ends the wait while slower ones still run (2026-12 openidea Fork CI:
+# Clippy red at minute 5, gh-wait reported at minute 48). --all keeps the old full wait.
+FF_MIXED='{"check_runs":[{"name":"clippy","status":"completed","conclusion":"failure","html_url":"https://ci.example/clippy"},{"name":"mac","status":"in_progress","html_url":"https://ci.example/mac"}]}'
+fresh
+resp 1 '200 OK' "$FF_MIXED"
+gw 20 commit "$CHECK_SHA" -R o/r -i 1 --log-lines 0
+check "FF: commit stops at the first failed check" 1 'stdout-has=fail:clippy; still running: mac' \
+    'stdout-has=https://ci.example/clippy' 'stdout-lacks=https://ci.example/mac' 'stderr-has=pass --all' calls=1 \
+    "last=RESULT: failure https://github.com/o/r/commit/$CHECK_SHA/checks"
+fresh
+resp 1 '200 OK' "$FF_MIXED"
+resp 2 '200 OK' '{"check_runs":[{"name":"clippy","status":"completed","conclusion":"failure"},{"name":"mac","status":"completed","conclusion":"success"}]}'
+gw 20 commit "$CHECK_SHA" -R o/r -i 1 --log-lines 0 --all
+check "FF: --all waits for every check" 1 'stdout-has=wait:1 running (mac)' 'stdout-has=fail:clippy' \
+    'stdout-lacks=still running' 'stderr-lacks=pass --all' calls=2
+fresh
+resp 1 '200 OK' '{"check_runs":[{"name":"flaky","status":"completed","conclusion":"failure"},{"name":"mac","status":"in_progress"}]}'
+resp 2 '200 OK' '{"check_runs":[{"name":"flaky","status":"completed","conclusion":"failure"},{"name":"mac","status":"completed","conclusion":"success"}]}'
+resp 3 '200 OK' "$SUITES_DONE"
+gw 20 commit "$CHECK_SHA" -R o/r -i 1 --ignore flaky
+check "FF: an ignored failure does not stop the wait" 0 'stdout-has=wait:1 running (mac)' stdout-has=ok
+fresh
+resp 1 '200 OK' '{"status":"in_progress","conclusion":null,"run_attempt":1}'
+jobs_resp 1 '{"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"failure","run_attempt":1},{"id":12,"name":"mac","status":"in_progress","run_attempt":1}]}'
+gw 20 run 7 -R o/r -i 1 --log-lines 0
+check "FF: run stops at the first failed job" 1 'stdout-has=fail:build; run still in progress' \
+    'stdout-has=failed jobs: build (failure)' 'stdout-lacks=mac (' 'stderr-has=pass --all' calls=2 \
+    'last=RESULT: failure https://github.com/o/r/actions/runs/7'
+fresh
+resp 1 '200 OK' '{"status":"queued","conclusion":null,"run_attempt":2}'
+jobs_resp 1 '{"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"failure","run_attempt":1}]}'
+resp 2 '200 OK' '{"status":"completed","conclusion":"success","run_attempt":2}'
+jobs_resp 2 '{"jobs":[{"id":13,"name":"build","status":"completed","conclusion":"success","run_attempt":2}]}'
+gw 20 run 7 -R o/r -i 1
+check "FF: an older attempt's failed job does not stop a rerun" 0 'stdout-has=wait:queued' 'stdout-lacks=fail:' \
+    'last=RESULT: success https://github.com/o/r/actions/runs/7'
+# A job finishing leaves the run's ETag alone (2026-12-20, openidea run 50626211186): only the
+# conditional jobs request behind the run's 304 sees the failure.
+fresh
+resp 1 '200 OK' '{"status":"in_progress","conclusion":null,"run_attempt":1}' 'ETag: "r1"'
+resp 2 '304 Not Modified' ''
+jobs_resp 1 '{"jobs":[{"id":11,"name":"build","status":"in_progress","run_attempt":1},{"id":12,"name":"mac","status":"in_progress","run_attempt":1}]}'
+touch "$S/jobs.2.304"
+jobs_resp 3 '{"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"failure","run_attempt":1},{"id":12,"name":"mac","status":"in_progress","run_attempt":1}]}'
+gw 20 run 7 -R o/r -i 1 --log-lines 0
+check "FF: a failed job behind an unchanged run (304) still ends the wait" 1 'stdout-has=jobs 0/2 done' \
+    'stdout-has=fail:build; run still in progress' 'argv-has=If-None-Match: "j1"' 'stdout-lacks=mac (' calls=6
+# A fail-fast exit leaves the run in progress, and gh run rerun refuses it: --rerun waits first.
+fresh
+resp 1 '200 OK' '{"status":"in_progress","conclusion":null,"run_attempt":1}' 'ETag: "r1"'
+resp 2 '304 Not Modified' ''
+resp 3 '200 OK' "$RR_OLD" 'ETag: "r2"'
+resp 4 '200 OK' '{"status":"completed","conclusion":"success","run_attempt":2}'
+gw 20 run 7 -R o/r -i 1 --rerun
+check "FF: --rerun waits for a running run to finish before rerunning" 0 'stderr-has=still running; waiting' \
+    'argv-has=If-None-Match: "r1"' 'stderr-has=attempt 1' 'last=RESULT: success https://github.com/o/r/actions/runs/7'
+[ "$(sed -n 4p "$S/argv")" = 'run rerun 7 --failed -R o/r' ] \
+    || { echo "FAIL FF: rerun only after the run completed: $(head -4 "$S/argv" | tr '\n' '|')"; fail=1; }
+
 # Progress cases.
 fresh
 resp 1 '200 OK' "$RUN_WAIT" 'ETag: "run1"'
@@ -628,9 +694,9 @@ jobs_resp 2 '{"jobs":[{"name":"build","status":"completed","conclusion":"success
 resp 4 '200 OK' "$RUN_OK"
 jobs_resp 3 '{"jobs":[{"name":"build","status":"completed","conclusion":"success"},{"name":"test-linux","status":"completed","conclusion":"success"},{"name":"deploy","status":"completed","conclusion":"success"}]}'
 gw 20 run 7 -R o/r -i 1
-check "progress: changed run fetches jobs, 304 costs no jobs request" 0 \
+check "progress: a 304 on a running run re-asks its jobs conditionally" 0 \
     'stdout-has=jobs 1/3 done, running: test-linux' 'stdout-has=jobs 2/3 done, running: deploy' \
-    'stdout-has=jobs 3/3 done' 'argv-has=If-None-Match: "run1"' calls=7
+    'stdout-has=jobs 3/3 done' 'argv-has=If-None-Match: "run1"' 'argv-has=If-None-Match: "j1"' calls=8
 
 fresh
 resp 1 '200 OK' "$RUN_WAIT"
@@ -766,7 +832,7 @@ jobs_resp 1 '{"jobs":[{"name":"windows-test","status":"completed","conclusion":"
 {"jobs":[{"id":12,"name":"test-linux","status":"completed","conclusion":"failure"}]}'
 echo 'later page failure' > "$S/log.12.out"
 gw 20 run 7 -R o/r --ignore 'windows-*' -i 1
-check "jobs: all pages participate in the failure decision" 1 'stdout-has=later page failure' argv-has=--paginate calls=3
+check "jobs: all pages participate in the failure decision" 1 'stdout-has=later page failure' argv-has=--paginate calls=4
 
 # Workflow names must resolve across all pages, including duplicate names.
 fresh
@@ -953,7 +1019,7 @@ resp 2 '304 Not Modified' ''
 resp 3 '200' "$RUN_OK" 'Etag: W/"def"'
 gw 20 run 7 -R o/r -i 1
 check "run: in_progress, 304, success" 0 stdout-has=wait:in_progress stdout-has=ok \
-    'argv-has=If-None-Match: W/"abc"' argv-has=repos/o/r/actions/runs/7 calls=5
+    'argv-has=If-None-Match: W/"abc"' argv-has=repos/o/r/actions/runs/7 calls=6
 
 fresh
 resp 1 '200 OK' '{"status":"completed","conclusion":"failure"}'

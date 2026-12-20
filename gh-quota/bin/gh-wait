@@ -8,7 +8,7 @@
 #   gh-wait pr  <number> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--sha commit] [-C dir] [--workflow file-or-name]
 #   gh-wait commit <sha> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--workflow file-or-name]
 #   gh-wait tag <name> [-R owner/repo] [-i seconds] [-t timeout-minutes] [--workflow file-or-name]
-#   All modes also accept: [-C dir] [--ignore glob ...] [--log-lines N]
+#   All modes also accept: [-C dir] [--ignore glob ...] [--log-lines N] [--all]
 #
 # pr waits for the head commit's check runs, then for every check suite that has runs
 # (a job with needs: gets its check run only after the jobs it needs finish).
@@ -31,6 +31,9 @@
 # Otherwise, no checks and no pending Actions suite, or no run of --workflow, exits 2
 # after GH_WAIT_NOCHECKS minutes (default 10).
 #
+# A failed (non-ignored) job or check ends the wait with exit 1 while the others still run: a slow
+# matrix leg (macOS, Windows) would otherwise hold back a failure known half an hour earlier.
+# --all waits for every check and reports all failures at the end.
 # Exit: 0 success, 1 finished but failed, 2 usage/API error or timeout (default 120 min).
 # The last stdout line is always `RESULT: success|failure|error <url or target>`: the run's URL,
 # the PR's or commit's checks page (also under --workflow), or `-` before the target is known.
@@ -38,7 +41,7 @@
 # then follows all matching runs, filtering known branches and PR events. Re-list
 # once after the first completion to include late runs; later arrivals are not tracked.
 # For reruns, the latest observed attempt of each run ID decides its result.
-# run --rerun reads the run's attempt, runs `gh run rerun <id> --failed` itself, and counts only a
+# run --rerun first waits for a still-running run to finish (GitHub cannot rerun it before), reads the run's attempt, runs `gh run rerun <id> --failed` itself, and counts only a
 # newer attempt: right after a rerun GitHub still serves the old attempt, already failed. A failed
 # rerun request exits 2 and is not retried (it is a write).
 # Completion prints run URLs or failing check URLs.
@@ -67,10 +70,11 @@ on_exit() {
 }
 trap on_exit EXIT
 usage() { sed -n 's/^#   //p' "$0" >&2; exit 2; }
-kind=auto target='' repo='' interval=15 timeout=120 want='' dir=. workflow='' log_lines=40 ignore_count=0 auto_guess=0 head_etag='' rerun=0
+kind=auto target='' repo='' interval=15 timeout=120 want='' dir=. workflow='' log_lines=40 ignore_count=0 auto_guess=0 head_etag='' rerun=0 fail_fast=1
 ignore_globs=()
 while [ $# -gt 0 ]; do
     if [ "$1" = --rerun ]; then rerun=1; shift; continue; fi
+    if [ "$1" = --all ]; then fail_fast=0; shift; continue; fi
     [ $# -ge 2 ] || usage
     case $1 in
         run|pr|commit|tag)
@@ -314,6 +318,16 @@ case $kind in
         jq_state='if .status == "completed" then (if .conclusion == "success" then "ok" else "fail:" + .conclusion end) else "wait:" + .status end'
         if [ "$rerun" = 1 ]; then
             read_api "$path" "run $target"
+            rerun_etag=$(hdr ETag)
+            # gh run rerun refuses a run that is still in progress (a fail-fast exit leaves one).
+            if [ "$(jq -r '.status' <<<"$body")" != completed ]; then
+                echo "gh-wait: run $target is still running; waiting for it to finish before the rerun" >&2
+                while [ "$(jq -r '.status' <<<"$body")" != completed ]; do
+                    sleep "$interval"
+                    read_api "$path" "run $target" "$rerun_etag"
+                    [ "$code" = 304 ] || rerun_etag=$(hdr ETag)
+                done
+            fi
             workflow_attempt=$(jq -r '.run_attempt // 1' <<<"$body") || exit 2
             echo "gh-wait: run $target on $repo is at attempt $workflow_attempt; rerunning its failed jobs" >&2
             if ! rerun_out=$(gh run rerun "$target" --failed -R "$repo" 2>&1); then
@@ -374,9 +388,14 @@ if [ "$kind" != run ]; then
         # shellcheck disable=SC2016 # These are jq variables.
         jq_state='.check_runs as $c
             | if ($c | length) == 0 then "wait:no checks yet"
+              elif FAIL_FAST and any($c[]; .status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") and any($c[]; .status != "completed") then
+                "fail:" + ([$c[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | .name] | join(", "))
+                + "; still running: " + ([$c[] | select(.status != "completed") | .name] | join(", "))
               elif any($c[]; .status != "completed") then "wait:\([$c[] | select(.status != "completed")] | length) running (\([$c[] | select(.status != "completed") | .name] | join(", ")))"
               elif all($c[]; .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral") then "ok"
               else "fail:" + ([$c[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | .name] | join(", ")) end'
+        [ "$fail_fast" = 1 ] || jq_state=${jq_state//FAIL_FAST/false}
+        jq_state=${jq_state//FAIL_FAST/true}
 fi
 
 workflow_pending=0 workflow_path='' workflow_branch='' workflow_pr='' workflow_head_repo=''
@@ -446,7 +465,7 @@ workflow_next() {
     target=$(jq -r '.id' <<<"$next") || exit 2
     workflow_attempt=$(jq -r '.run_attempt' <<<"$next") || exit 2
     echo "gh-wait: workflow $workflow run $target (attempt $workflow_attempt)" >&2
-    kind=run workflow_pending=0 etag='' last='' run_snapshot='' jobs='[]' jobs_valid=0 last_jobs='' last_ignored=''
+    kind=run workflow_pending=0 etag='' last='' run_snapshot='' run_resp='' jobs='[]' jobs_valid=0 jobs_etag='' last_jobs='' last_ignored=''
     path="repos/$repo/actions/runs/$target"
     jq_state='if .status == "completed" then (if .conclusion == "success" then "ok" else "fail:" + .conclusion end) else "wait:" + .status end'
 }
@@ -503,7 +522,7 @@ print_urls() {
     else
         printf '%s\n' "$checks_all" "$body" | jq -rs --arg result "$state" '
             .[0] as $all | .[1] | [if $result == "ok" then $all[] else .check_runs[] end
-            | select($result == "ok" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))
+            | select($result == "ok" or (.status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))
             | .html_url // .details_url // empty
             | if $result == "ok" then sub("/job/[0-9]+.*$"; "") else . end] | unique[]'
     fi
@@ -646,14 +665,26 @@ failure_details() {
     done <<<"$items"
 }
 
-# One jobs-list request (per 100 jobs) per changed run body; never on a 304.
-# Progress is advisory: a jobs read error leaves the workflow's conclusion intact.
+# read_jobs: the run's jobs, as a conditional request with its own ETag. A job finishing does not
+# change the run's ETag, so a running run's jobs are re-asked on every poll; a 304 is free.
+# Returns 0 when the jobs changed. Progress is advisory: a read error keeps the conclusion intact.
 read_jobs() {
-    local data picture
-    jobs_valid=0 jobs='[]'
-    if ! data=$(gh api "$path/jobs?per_page=100" --paginate 2>"$errf"); then
+    local data picture resp code
+    resp=$(gh api -i ${jobs_etag:+-H "If-None-Match: $jobs_etag"} "$path/jobs?per_page=100" 2>"$errf")
+    code=$(head -1 <<<"$resp" | awk '{print $2}' | tr -d '\r')
+    [ "$code" != 304 ] || return 1
+    if [ "$code" != 200 ]; then
+        jobs_valid=0 jobs='[]' jobs_etag=''
         echo "gh-wait: reading jobs: $(head -3 "$errf")" >&2
-        return
+        return 0
+    fi
+    jobs_etag=$(hdr ETag)
+    data=$(awk 'f; /^\r?$/ {f=1}' <<<"$resp")
+    # shortcut: past 100 jobs the ETag only covers page 1, so later pages refresh with it.
+    if [[ $(hdr Link) == *'rel="next"'* ]] && ! data=$(gh api "$path/jobs?per_page=100" --paginate 2>"$errf"); then
+        jobs_valid=0 jobs='[]' jobs_etag=''
+        echo "gh-wait: reading jobs: $(head -3 "$errf")" >&2
+        return 0
     fi
     jobs=$(jq -cs '[.[].jobs[]]' <<<"$data") || exit 2
     jobs_valid=1
@@ -664,7 +695,7 @@ read_jobs() {
         last_jobs=$picture
     fi
 }
-run_snapshot='' jobs='[]' jobs_valid=0 last_jobs=''
+run_snapshot='' run_resp='' jobs='[]' jobs_valid=0 jobs_etag='' last_jobs=''
 
 # actions_pending: the commit has an unfinished Actions check suite (a workflow queued or running).
 actions_pending() {
@@ -685,6 +716,11 @@ while :; do
     err=$(head -3 "$errf" | tr '\r\n' '  ' | sed 's/ *$//')
     # Primary rate limit used up: wait for the reset (bounded by the deadline), not an error.
     rate_wait && continue
+    # An unchanged running run can still have a job that just failed: when its jobs changed,
+    # evaluate the last run answer again with them.
+    if [ "$code" = 304 ] && [ "$kind" = run ] && [[ $last == wait:* ]] && [ -n "$run_resp" ] && read_jobs; then
+        resp=$run_resp code=200
+    fi
     case $code in
         304)
             errors=0
@@ -698,6 +734,7 @@ while :; do
             errors=0
             etag=$(hdr ETag)
             body=$(awk 'f; /^\r?$/ {f=1}' <<<"$resp")
+            [ "$kind" != run ] || run_resp=$resp
             if [ "$workflow_pending" != 0 ]; then
                 workflow_collect
                 if [ "$workflow_queue" != '[]' ] || [ "$workflow_pending" = 2 ]; then
@@ -732,6 +769,12 @@ while :; do
                 bad_omitted=$(jq -c "$bad_jobs" <<<"$omitted") || exit 2
                 if [[ $state == fail:* ]] && [ "$jobs_valid" = 1 ] \
                     && [ "$bad_kept" = '[]' ] && [ "$bad_omitted" != '[]' ]; then state=ok; fi
+                # Fail early on a failed job of this attempt (an older attempt's jobs can still be served).
+                if [ "$fail_fast" = 1 ] && [[ $state == wait:* ]] && [[ $state != 'wait:run attempt'* ]] && [ "$jobs_valid" = 1 ]; then
+                    early=$(jq -r --argjson a "$(jq '.run_attempt // 1' <<<"$body")" \
+                        '[.[] | select((.run_attempt // $a) == $a) | .name] | join(", ")' <<<"$bad_kept") || exit 2
+                    [ -z "$early" ] || state="fail:$early; run still in progress"
+                fi
             fi
             # pr: a job with needs: has no check run until the jobs it needs finish, so all-green
             # runs can still have a workflow running. Ask the check suites once, only now.
@@ -768,10 +811,17 @@ while :; do
                     fi
                     print_urls || exit 2
                     if [ "$kind" = run ]; then
-                        jq -r '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
+                        jq -r '[.[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
                             | "\(.name) (\(.conclusion))"] | "failed jobs: " + join(", ")' <<<"$run_jobs" || exit 2
                     fi
                     failure_details
+                    if [[ $state == *'; still running: '* || $state == *'; run still in progress' ]]; then
+                        echo "gh-wait: stopped at the first failure while other checks still run; pass --all to wait for all of them" >&2
+                        # One failing run decides --workflow's result; a completed failure still re-lists
+                        # below, since a newer attempt of it may have started.
+                        gw_result=failure
+                        exit 1
+                    fi
                     if [ -n "$workflow_path" ]; then workflow_finish 1; continue; fi
                     gw_result=failure
                     exit 1

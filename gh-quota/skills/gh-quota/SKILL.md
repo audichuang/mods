@@ -38,17 +38,18 @@ gh-wait tag <tag> -R owner/repo --workflow release.yml   # 等 tag push 觸發�
 - 跑的時候狀態有變化就印一行進度（run 與 `--workflow` 是 `jobs 3/7 done, running: …`，pr／commit 是 `wait:N running (…)`）；結束時印 run 或失敗 check 的 URL，失敗時附上最多 3 個失敗 job 的 log 尾巴（`--log-lines N`，預設 40，0 關掉）。不用另外抓 log 或查 jobs。
 - `--ignore <glob>` 可重複：符合的 check 不等、失敗也不算。非忽略的都完成、只剩被忽略的還在跑時，再等 30 秒（`GH_WAIT_GRACE`）看有沒有新 check 出現，沒有就收工。
 - `--workflow` 會等所有符合的 run（同一個 commit 可能同時有 push 與 pull_request 兩個 run），全部成功才回 0；第一個跑完後會再列一次，之後才出現的 run 不追。
+- 有任何一個（沒被 `--ignore` 的）check 或 job 已經失敗，就立刻回 1，不等其他還在跑的（例如 Clippy 第 5 分鐘紅了，不再等 macOS 測試跑到第 48 分鐘）；stdout 的狀態行是 `fail:<失敗的>; still running: …`。要每個 check 都跑完、一次看到所有失敗才加 `--all`。`--workflow` 的某個 run 提早失敗時，整個等待就以 1 結束。
 
 - 一律放背景（`run_in_background`）。前景會被 Bash 工具的 10 分鐘上限砍掉，`timeout` 設再大也一樣；不要接 `| tail`：它的輸出本來就短，背景任務結束時回報的就是 gh-wait 的結束碼；接了 pipe 就變成 tail 的，而 macOS 上 agent 的 shell 是 zsh，沒有 `PIPESTATUS` 可以補救。也不要在後面加 `; echo $?`、`echo rc=$?`：結束碼會變成 echo 的 0，失敗被藏起來；gh-wait 自己會印結果，通知帶的就是真的結束碼。專案規定要前景等（例如 Orca 會把閒置的 run 當成結束而關掉 terminal）時，照專案用 `-t 9` 前景跑，一樣不接 pipe；回 2 且 stderr 有 `timeout after` 就再叫一次。
 - 等通知就好：通知來之前不讀它的輸出檔、不 `pgrep`、不另外跑 `gh run view`／`gh pr checks`，那些都是在它旁邊再打一次 API。
 - push 完馬上等 PR：GitHub 可能還回報舊的 head commit，它的 checks 早就跑完了，會讀到舊結果。在 PR 分支的 checkout 裡跑，分支有 upstream 或 pushRemote 指向 PR 的 head repo（`git push -u` 過），且 HEAD 已經 push 時，`gh-wait pr` 會自己等 PR head 變成 HEAD，最多 2 分鐘，等不到（例如 PR 已被 Update branch 推得更新）就改看 PR 當下的 head，並在 stderr 註明。其他情況（不在那個 checkout、push 時沒加 `-u`）帶 `--sha <剛推的 commit>`，它會一直等到 PR head 變成那個 commit 或逾時。不要用 `sleep` 墊時間。
 
 - 同一個 commit 重跑過 CI（例如把 PR 先關再開）時，舊那輪失敗的 check suite 還掛在這個 commit 上，`gh-wait pr` 會把它算進去而回報失敗。先查新那輪的 run id,改用 `gh-wait run <新 run id>` 等。
-- 重跑失敗的 job 不要自己跑 `gh run rerun` 再接 `gh-wait run`：GitHub 幾秒內還回報上一輪的失敗，gh-wait 會立刻回 1。改用 `gh-wait run <run-id> -R owner/repo --rerun`，它自己送出重跑、只認新的那一輪；重跑請求被拒（例如 run 還沒跑完）就回 2，不會重送。
+- 重跑失敗的 job 不要自己跑 `gh run rerun` 再接 `gh-wait run`：GitHub 幾秒內還回報上一輪的失敗，gh-wait 會立刻回 1。改用 `gh-wait run <run-id> -R owner/repo --rerun`，它自己送出重跑、只認新的那一輪（run 還在跑，例如剛被提早回報失敗時，會先等它跑完再重跑）；重跑請求被拒（例如 run 還沒跑完）就回 2，不會重送。
 
 - 結束碼：0 成功、1 失敗（`pr` 印出失敗的 check，`run` 印出失敗的 job）、2 參數錯誤、API 錯誤或逾時（stderr 會寫是哪一種，並附上 gh 自己的錯誤訊息）。
 - stdout 最後一行一定是 `RESULT: success|failure|error <網址>`：`run` 是 run 的網址，`pr` 是 PR 的 checks 頁，`commit`／`tag`（含 `--workflow`）是該 commit 的 checks 頁，還不知道目標時是 `-`。跟結束碼一致（0／1／2），被砍掉也印 `error`，不會印 `success`。讀結果看這行就好，不必另外拿結束碼。
-- 選項：`-i` 輪詢秒數（預設 15）、`-t` 逾時分鐘（預設 120）、`--sha`（只有 `pr`：先等 PR head 變成這個 commit，可給短 sha）、`-C`、`--workflow`、`--ignore`、`--log-lines`（見上）。
+- 選項：`-i` 輪詢秒數（預設 15）、`-t` 逾時分鐘（預設 120）、`--sha`（只有 `pr`：先等 PR head 變成這個 commit，可給短 sha）、`-C`、`--workflow`、`--ignore`、`--log-lines`、`--all`（見上）。
 - 需要 `gh` 和 `jq`；沒有 jq 會立刻說明並結束。
 - gh 沒登入會立刻結束（結束碼 2）；網路錯誤或 5xx 會重試，連續 5 次才放棄；額度用完（403／429 且剩 0）會等到重置時間再繼續，不算錯誤（一開始讀 PR head 那次也一樣）。
 - 它帶 ETag 做條件請求，狀態沒變時 GitHub 回 304，不扣額度；只有狀態真的變了才算一次。
