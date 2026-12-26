@@ -1532,6 +1532,14 @@ resp 2 '200 OK' "$RUN_OK"
 gw 20 run 7 -R o/r -i 1
 check "rate limit: waits for reset, not an error" 0 'stderr-has=rate limit' stderr-lacks=attempt stdout-has=ok
 
+# A secondary rate limit leaves quota over and says how long to stay away: obey it, don't count it as an error.
+fresh
+resp 1 '403 Forbidden' '{"message":"You have exceeded a secondary rate limit"}' 'X-Ratelimit-Remaining: 4000' 'Retry-After: 2'
+echo 'gh: You have exceeded a secondary rate limit (HTTP 403)' > "$S/1.err"; echo 1 > "$S/1.rc"
+resp 2 '200 OK' "$RUN_OK"
+gw 20 run 7 -R o/r -i 1
+check "secondary rate limit: waits Retry-After, not an error" 0 'stderr-has=waiting 2s' stderr-lacks=attempt stdout-has=ok
+
 fresh
 for n in 1 2 3 4 5; do echo 'error connecting to api.github.com' > "$S/$n.err"; echo 1 > "$S/$n.rc"; done
 GH_WAIT_MINUTE=60 gw 30 run 7 -R o/r -i 1

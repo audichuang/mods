@@ -167,6 +167,12 @@ DENY|ssh -o "StrictHostKeyChecking no" ubuntu 'while true; do gh api x; sleep 5;
 allow|ssh -o "StrictHostKeyChecking no" ubuntu gh run view 1
 allow|while read r; do gh repo view "$r"; done < repos.txt
 DENY:沒有 sleep|while read r; do gh run view 1; done < list
+DENY:沒有 sleep|while read r; do j=$(date); gh api "repos/a/b/actions/jobs/$j"; done < list
+DENY:sleep 5 秒|for i in $(seq 30); do n=$((i+1)); gh run view 1; sleep 5; done
+allow|while read id br; do j=$(gh run view $id -R a/b --json jobs --jq '.jobs[]|select(.name=="x")|.databaseId'); [ -z "$j" ] && continue; gh api repos/a/b/actions/jobs/$j/logs | grep FAIL; done < runs.txt
+allow|while read id; do gh run view $id --json jobs --jq '.jobs[].databaseId' | while read j; do gh api repos/a/b/actions/jobs/$j/logs; done; done < runs.txt
+allow|while read r; do for j in $(gh api "repos/a/b/actions/runs/$r/jobs" --jq '.jobs[].id'); do gh api repos/a/b/actions/jobs/$j/logs; done; done < runs.txt
+allow|while read w b; do br=${b#refs/heads/}; gh pr list -R a/b --head "$br" --state all; done < wts.txt
 DENY:沒有 sleep|tail -f log | while read l; do gh run view 1 --json status; done
 allow|gh issue list --json number -q ".[].number" | while read n; do gh issue view $n; done
 allow|while IFS= read -r r; do gh api "repos/$r"; done < repos.txt
@@ -215,6 +221,13 @@ DENY:gh-wait pr 5 -R o/r|while true; do gh -R o/r pr checks 5; sleep 5; done
 DENY:gh-wait pr 7 -R owner/repo|while true; do gh pr view 7 --json statusCheckRollup; sleep 5; done
 DENY:gh-wait pr <number> -R owner/repo|while true; do gh pr view "$PR" --json statusCheckRollup; sleep 5; done
 DENY:gh pr merge --auto|while ! gh pr view 3 --json state -q .state | grep -q MERGED; do sleep 20; done
+DENY:gh event listen --resource https://github.com/OWNER/REPO/pull/3 --event|while ! gh pr view 3 --json state -q .state | grep -q MERGED; do sleep 20; done
+DENY:gh event listen --resource https://github.com/a/b/pull/5 --event|while true; do gh pr view 5 -R a/b --json reviews,reviewDecision; sleep 30; done
+DENY:gh event listen --resource https://github.com/o/r/pull/9882 --event|for i in $(seq 60); do gh api repos/o/r/pulls/9882/reviews --jq length; sleep 30; done
+DENY:gh event listen --resource https://github.com/o/r/pull/7 --event|while true; do gh api repos/o/r/issues/7/comments; sleep 30; done
+DENY:--follow|while :; do gh event listen --resource https://github.com/o/r/pull/9 --event com.github.pull_request.review.submitted.v1 --timeout 28m; gh pr view 9 -R o/r --json state; done
+DENY:gh-wait pr 7 -R owner/repo|while true; do gh pr view 7 --json state,statusCheckRollup; sleep 5; done
+allow|gh event listen --resource https://github.com/o/r/pull/9 --event com.github.pull_request.state.changed.v1 --timeout 2h
 DENY:不等 PR|while true; do gh pr view 5 --json mergeable; sleep 5; done
 DENY:gh pr view 5 -R a/b|while true; do gh pr view 5 -R a/b --comments; sleep 5; done
 DENY:gh-wait run 1 -R o/r|for i in $(seq 7200); do gh api repos/o/r/actions/runs/1 > "status-$i.json"; sleep 0.1; done
