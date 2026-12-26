@@ -328,4 +328,6 @@ if [ "$(wc -l < "$log" | tr -d ' ')" = 1 ] && [ "$(wc -c < "${log}.1" | tr -d ' 
 else echo "FAIL log: not rotated past 1 MB"; fail=1; fi
 GH_QUOTA_HOOK_LOG=$log run "log: allow writes nothing" allow 10 cmd "gh run view 1"
 [ "$(wc -l < "$log" | tr -d ' ')" = 1 ] && echo "ok   log: allow left the log alone" || { echo "FAIL log: allow wrote a line"; fail=1; }
+# Monitor scripts poll too, so the hook has to be registered for that tool as well.
+grep -q '"matcher": "Bash|Monitor"' "$(dirname "$0")/../hooks/hooks.json" && echo "ok   hooks.json covers Monitor" || { echo "FAIL hooks.json: Monitor not covered"; fail=1; }
 exit $fail
