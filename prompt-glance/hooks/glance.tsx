@@ -271,7 +271,8 @@ async function readGhQuota($: EngineInterface) {
     }
   }
   if (ghBin === null) return
-  const ran = await $.process.run([ghBin, 'api', 'rate_limit', '--jq', GH_JQ], { timeoutMs: 15_000 }).catch(() => undefined)
+  // A long limit on purpose: gh may be refreshing an expiring login, and killing it then can sign the user out.
+  const ran = await $.process.run([ghBin, 'api', 'rate_limit', '--jq', GH_JQ], { timeoutMs: 90_000 }).catch(() => undefined)
   // exit 4, or gh asking for `gh auth login`: no token at all, which the gauge says as it does for the anonymous 60
   const noLogin = ran !== undefined && (ran.exitCode === 4 || /gh auth login/.test(`${ran.stdout}\n${ran.stderr}`))
   const quota: GhQuota | undefined = ran?.exitCode === 0 ? parseRateLimit(ran.stdout) : noLogin ? { anon: true } : undefined

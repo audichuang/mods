@@ -70,7 +70,7 @@ on_exit() {
 }
 trap on_exit EXIT
 usage() { sed -n 's/^#   //p' "$0" >&2; exit 2; }
-kind=auto target='' repo='' interval=15 timeout=120 want='' dir=. workflow='' log_lines=40 ignore_count=0 auto_guess=0 head_etag='' rerun=0 fail_fast=1
+kind=auto target='' repo='' interval=30 timeout=120 want='' dir=. workflow='' log_lines=40 ignore_count=0 auto_guess=0 head_etag='' rerun=0 fail_fast=1
 ignore_globs=()
 while [ $# -gt 0 ]; do
     if [ "$1" = --rerun ]; then rerun=1; shift; continue; fi
@@ -111,17 +111,22 @@ hdr() {
     awk -v k="$1" 'NR > 1 && /^\r?$/ {exit}
         {i = index($0, ":"); if (i && tolower(substr($0, 1, i - 1)) == tolower(k)) {v = substr($0, i + 1); gsub(/^ +|\r/, "", v); print v; exit}}' <<<"$resp"
 }
-# rate_wait: when $code/$resp say the primary rate limit is used up, sleep until the reset
-# (bounded by the deadline) and succeed; otherwise fail without sleeping.
+# rate_wait: when $code/$resp say a rate limit was hit, sleep as long as GitHub asks (Retry-After, which
+# secondary limits send, else the primary limit's reset; bounded by the deadline) and succeed;
+# otherwise fail without sleeping. Retrying sooner can get the account blocked.
 rate_wait() {
-    [[ $code =~ ^(403|429)$ ]] && [ "$(hdr X-Ratelimit-Remaining)" = 0 ] || return 1
+    [[ $code =~ ^(403|429)$ ]] || return 1
     local reset pause left
-    reset=$(hdr X-Ratelimit-Reset)
-    [[ $reset =~ ^[0-9]+$ ]] || reset=$(($(date +%s) + 60))
-    pause=$((reset - $(date +%s) + 1)) left=$((deadline - SECONDS))
+    pause=$(hdr Retry-After) left=$((deadline - SECONDS))
+    if ! [[ $pause =~ ^[0-9]+$ ]]; then
+        [ "$(hdr X-Ratelimit-Remaining)" = 0 ] || return 1
+        reset=$(hdr X-Ratelimit-Reset)
+        [[ $reset =~ ^[0-9]+$ ]] || reset=$(($(date +%s) + 60))
+        pause=$((reset - $(date +%s) + 1))
+    fi
     [ $pause -gt $left ] && pause=$left
     [ $pause -lt 1 ] && pause=1
-    echo "$(date +%H:%M:%S) rate limit used up, waiting ${pause}s for the reset" >&2
+    echo "$(date +%H:%M:%S) rate limit hit, waiting ${pause}s for the reset" >&2
     sleep $pause
 }
 # read_api <path> <label> [etag] [optional]: optional reads get one attempt and may fail
@@ -714,7 +719,7 @@ while :; do
     rc=$?
     code=$(head -1 <<<"$resp" | awk '{print $2}' | tr -d '\r')
     err=$(head -3 "$errf" | tr '\r\n' '  ' | sed 's/ *$//')
-    # Primary rate limit used up: wait for the reset (bounded by the deadline), not an error.
+    # Rate limit hit: wait for the reset (bounded by the deadline), not an error.
     rate_wait && continue
     # An unchanged running run can still have a job that just failed: when its jobs changed,
     # evaluate the last run answer again with them.

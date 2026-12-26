@@ -63,7 +63,8 @@ export const register: Register = (on, options) => {
       if (gh === undefined) {
         return { kind: 'no-gh', text: 'GH 額度：找不到 gh', detail: GH.join(' ') }
       }
-      const ran = await $.process.run([gh, 'api', 'rate_limit', '--jq', JQ], { cwd, timeoutMs: 15_000 }).catch(() => undefined)
+      // A long limit on purpose: gh may be refreshing an expiring login, and killing it then can sign the user out.
+      const ran = await $.process.run([gh, 'api', 'rate_limit', '--jq', JQ], { cwd, timeoutMs: 90_000 }).catch(() => undefined)
       if (ran === undefined) {
         return { kind: 'timeout', text: 'GH 額度：查詢逾時', detail: gh }
       }

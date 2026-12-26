@@ -54,6 +54,7 @@ GH_CALL = re.compile(POS + r'(?P<gh>' + GH + r')' + REPO
 FOR_VAR = re.compile(r'for\s+([A-Za-z_]\w*)\s+in\b')
 READ_ARGS = re.compile(r'\bread\b([^;\n]*?)(?:;|\n|\bdo\b)')
 READ_VAR = re.compile(r'(?<![-\w])([A-Za-z_]\w*)\b')
+ASSIGN = re.compile(r'(?<![\w$-])([A-Za-z_]\w*)=([^;\n]*)')
 SLEEP = re.compile(r'\bsleep\s+([^\s;&|)]+)')
 LITERAL = re.compile(r'(\d+(?:\.\d+)?)([smhd]?)')
 UNIT = {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}
@@ -104,7 +105,10 @@ _API_RUN_RE = re.compile(
     r'(?:repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/[^\s]*?)?'
     r'(?:actions/runs(?:/(\d+)(?=[/?#\s]|$))?|actions/jobs\b|check-runs\b|check-suites\b)'
 )
-_PR_STATE_RE = re.compile(r'\b(?:state|mergeable|comments)\b')
+_PR_EVENT_RE = re.compile(r'\b(?:state|comments|reviews|latestReviews|reviewDecision|mergedAt)\b')
+_PR_MERGEABLE_RE = re.compile(r'\b(?:mergeable|mergeStateStatus)\b')
+_API_PR_EVENT_RE = re.compile(r'repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pulls/(\d+)/(?:reviews|comments)|issues/(\d+)/comments)\b')
+_LISTEN_URL_RE = re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)')
 _PR_CHECKS_RE = re.compile(r'\b(?:statusCheckRollup|checks)\b')
 _VALUE_FLAGS = frozenset({'-R', '--repo', '-i', '--interval', '-t', '--template',
                           '-j', '--job', '-a', '--attempt', '-q', '--jq', '--json',
@@ -119,6 +123,19 @@ def _unquote(tok):
 
 def _cmd_end(cmd, mask, start, limit):
     return next((k for k in range(start, limit) if cmd[k] in ';&|\n)<>' and mask[k] == CODE), limit)
+
+
+def _event_hint(repo, num):
+    """What to run instead of polling a PR for reviews, comments, merge or close."""
+    repo_arg = f'-R {repo}' if repo else '-R owner/repo'
+    # One fixed set of event types: gh reuses a subscription only for the same set, and an account has 100.
+    return ('\n等 review／留言／合併／關閉改用事件，不要迴圈（`gh-wait` 只等 checks）：\n'
+            f'`gh event listen --resource https://github.com/{repo or "OWNER/REPO"}/pull/{num} --event '
+            'com.github.pull_request.review.submitted.v1,com.github.pull_request.comment.created.v1,'
+            'com.github.pull_request.state.changed.v1 --timeout 2h`\n'
+            '單獨放背景跑，收到第一個事件就結束並通知（要連續收才加 `--follow`）。之前的變化不會補送：'
+            f'stderr 出現 `Listening for events` 後用 `gh pr view {num} {repo_arg}` 讀一次現況。\n'
+            '只是要 checks 過了就合併用 `gh pr merge --auto`。')
 
 
 def _hint_for_call(call_slice):
@@ -186,13 +203,22 @@ def _hint_for_call(call_slice):
                 '放背景跑，等通知。')
     if group == 'pr' and sub in ('view', 'checks'):
         num = pos[2] if len(pos) > 2 and pos[2].isascii() and pos[2].isdigit() else '<number>'
-        if sub == 'view' and _PR_STATE_RE.search(call_slice) and not _PR_CHECKS_RE.search(call_slice):
-            return (f'\n`gh-wait` 不等 PR 的 state／mergeable／comments（它只等 checks）；'
-                    f'請改為單次 `gh pr view {num} {repo_arg}` 確認，或用 `gh pr merge --auto`。\n'
-                    '若需等待請放背景跑，等通知。')
+        if sub == 'view' and not _PR_CHECKS_RE.search(call_slice):
+            if _PR_MERGEABLE_RE.search(call_slice):
+                return ('\n`gh-wait` 不等 PR 的 mergeable（它只等 checks）。GitHub 收到讀取才開始算 mergeable，'
+                        f'UNKNOWN 時先做別的事，之後單次 `gh pr view {num} {repo_arg}` 再讀一次；'
+                        '要能合併就合併用 `gh pr merge --auto`。')
+            if _PR_EVENT_RE.search(call_slice):
+                return _event_hint(repo, num)
         return (f'\n等 PR checks 請改用 `gh-wait pr {num} {repo_arg}`（ETag 304 不扣額度，失敗會印出失敗 job 的 log）。\n'
                 '放背景跑，等通知。')
+    if group == 'event' and sub == 'listen':
+        m = _LISTEN_URL_RE.search(call_slice)
+        return _event_hint(m.group(1), m.group(2)) if m else _event_hint(None, '<number>')
     if group == 'api':
+        m = _API_PR_EVENT_RE.search(' '.join(pos[1:]))
+        if m:
+            return _event_hint(m.group(1), m.group(2) or m.group(3))
         m = _API_RUN_RE.search(' '.join(pos[1:]))
         if m:
             api_repo = repo or m.group(1)
@@ -358,6 +384,14 @@ def batch(cmd, mask, kind, start, end):
         names = READ_VAR.findall(m.group(1)) if m else []
     if not names:
         return False
+    # What the loop derives from its item is per-item too: the job id looked up from a run id, or
+    # the variable of a nested for / while read. A counter loop around a fixed target gains nothing.
+    names += [m.group(1) for m in FOR_VAR.finditer(cmd, start + 1, end) if mask[m.start()] == CODE]
+    names += [n for m in READ_ARGS.finditer(cmd, start + 1, end) if mask[m.start()] == CODE
+              for n in READ_VAR.findall(m.group(1))]
+    for m in ASSIGN.finditer(cmd, start, end):
+        if mask[m.start()] == CODE and re.search(r'\$\{?(?:' + '|'.join(names) + r')\b', m.group(2)):
+            names.append(m.group(1))
     # gh inside a payload (bash -c 'gh api user') can't be tied to the item: not a batch.
     if any(gh_called(p, code_mask(p), 0, len(p), MAX_DEPTH) for p in payloads(cmd, mask, start, end)):
         return False

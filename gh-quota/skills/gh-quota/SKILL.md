@@ -1,6 +1,6 @@
 ---
 name: gh-quota
-description: 等 GitHub Actions／CI 跑完、等 PR checks、checks 過了再合併 PR、查 GitHub API 額度時使用。涵蓋 gh run watch、gh pr checks --watch、輪詢 gh run view／gh pr view、gh pr merge --auto、API rate limit exceeded、HTTP 403、額度用完。用 gh-wait 取代輪詢。
+description: 等 GitHub Actions／CI 跑完、等 PR checks、等 PR 的 review／留言／合併／關閉、checks 過了再合併 PR、查 GitHub API 額度時使用。涵蓋 gh run watch、gh pr checks --watch、輪詢 gh run view／gh pr view、gh pr merge --auto、API rate limit exceeded、HTTP 403、額度用完。用 gh-wait（CI）與 gh event listen（review、留言、合併）取代輪詢。
 ---
 
 # GitHub API 額度
@@ -49,9 +49,9 @@ gh-wait tag <tag> -R owner/repo --workflow release.yml   # 等 tag push 觸發�
 
 - 結束碼：0 成功、1 失敗（`pr` 印出失敗的 check，`run` 印出失敗的 job）、2 參數錯誤、API 錯誤或逾時（stderr 會寫是哪一種，並附上 gh 自己的錯誤訊息）。
 - stdout 最後一行一定是 `RESULT: success|failure|error <網址>`：`run` 是 run 的網址，`pr` 是 PR 的 checks 頁，`commit`／`tag`（含 `--workflow`）是該 commit 的 checks 頁，還不知道目標時是 `-`。跟結束碼一致（0／1／2），被砍掉也印 `error`，不會印 `success`。讀結果看這行就好，不必另外拿結束碼。
-- 選項：`-i` 輪詢秒數（預設 15）、`-t` 逾時分鐘（預設 120）、`--sha`（只有 `pr`：先等 PR head 變成這個 commit，可給短 sha）、`-C`、`--workflow`、`--ignore`、`--log-lines`、`--all`（見上）。
+- 選項：`-i` 輪詢秒數（預設 30）、`-t` 逾時分鐘（預設 120）、`--sha`（只有 `pr`：先等 PR head 變成這個 commit，可給短 sha）、`-C`、`--workflow`、`--ignore`、`--log-lines`、`--all`（見上）。
 - 需要 `gh` 和 `jq`；沒有 jq 會立刻說明並結束。
-- gh 沒登入會立刻結束（結束碼 2）；網路錯誤或 5xx 會重試，連續 5 次才放棄；額度用完（403／429 且剩 0）會等到重置時間再繼續，不算錯誤（一開始讀 PR head 那次也一樣）。
+- gh 沒登入會立刻結束（結束碼 2）；網路錯誤或 5xx 會重試，連續 5 次才放棄；額度用完（403／429 且剩 0）會等到重置時間、次級限流會等 GitHub 給的 `Retry-After` 秒數再繼續，不算錯誤（一開始讀 PR head 那次也一樣）。
 - 它帶 ETag 做條件請求，狀態沒變時 GitHub 回 304，不扣額度；只有狀態真的變了才算一次。
 - 狀態 5 分鐘沒變會印 `unchanged for N min: …`（`pr` 模式會列出還在跑的 check）；一直卡住就是 CI 本身卡死，不是還在正常等。
 - `pr` 模式看 head commit 的 check runs（Actions 與其他 GitHub App），不看外部服務的舊式 commit status，最多讀 100 個 check；開始等 checks 之後 PR 又 push，它仍盯著原本那個 commit。每次 check runs 全綠時都會再查一次 check suites（這段空檔每輪多花 1 次請求），有 check run 的 suite 都跑完才算成功，所以 `needs:` 的後續 job 還沒建出 check run 時會印 `wait:N workflow still running` 繼續等，不會提早回 0。
@@ -59,6 +59,38 @@ gh-wait tag <tag> -R owner/repo --workflow release.yml   # 等 tag push 觸發�
 ## 等 checks 過了就合併
 
 不用等。`gh pr merge <number> --auto --squash`（或 `--merge`），GitHub 會在 required checks 過了之後自己合併。前提是 repo 開了 auto-merge，且目標分支有 required checks；沒有 required checks 時 `--auto` 會立刻合併，不會等 CI。
+
+## 等 review、留言、合併、關閉
+
+`gh-wait` 只等 checks。等人或 bot 的動作用 GitHub 的事件串流，單獨一個呼叫放背景（`run_in_background`）：
+
+```bash
+gh event listen --resource https://github.com/OWNER/REPO/pull/N --event com.github.pull_request.review.submitted.v1,com.github.pull_request.comment.created.v1,com.github.pull_request.state.changed.v1 --timeout 2h
+```
+
+1. 先開監聽，stderr 出現 `Listening for events` 後再用 `gh pr view N --json state,reviews,comments` 讀一次現況：監聽前與斷線重連期間的事件不會補送。順序反了會漏。
+2. 收到第一個事件就結束並叫醒你。事件只說「有變化」，再讀一次 PR 看內容；還要等就重開一次監聽，不包迴圈。沒有新事件就不讀。
+3. 結束碼 8 是逾時，不代表有事發生。PR 被關閉而沒合併時停下來回報，不繼續等。
+
+- 逐行 review 留言算 `review.submitted`，PR 對話頁的留言才是 `comment.created`（gh 2.108.0 起）。
+- 不加 `--follow`：它不會結束，也就叫不醒你。只有要連續處理好幾輪 review、會自己回頭讀輸出時才用。
+- 事件類型照抄上面那一組：同一個 PR 配同一組類型會共用訂閱，每個帳號最多 100 個，24 小時自動過期，不用刪。
+- 等 CI 不用它：每個 check suite 各發一次，沒有「全部跑完」事件，也不支援 commit、tag、單一 run。
+- 公開預覽中，只支援 github.com 的 PR，帳號要開通。回 403 `not enabled for this account` 就改成隔久一點單次讀取，不重試。
+
+## 省請求的讀法
+
+- 要的欄位一次拿齊：`gh pr view N --json state,reviews,comments,statusCheckRollup` 一個請求，不拆成好幾次；讀過的存成變數或檔案，不重讀。
+- 清單用伺服器端條件縮小（`?head=owner:branch`、`--branch`、`--commit`、`per_page=100`），不整份 `--paginate` 抓回來再 grep。
+- 短時間會重複讀、舊一點沒關係的資料：`gh api --cache 10m <path>`。
+- 批次一個接一個跑，不並行；連續寫入（留言、改 label、dispatch）每次隔 1 秒以上。並行與連續寫入撞的是次級限流，額度還有剩也會被擋。
+- 403／429 照 `Retry-After` 等，沒有就至少等 1 分鐘；404 先查 repo 名與權限，不重複打。
+- 讀檔案或 commit 歷史用 git（`git fetch`、`git show origin/main:path`），不吃 API 額度。
+
+## gh 的兩個坑
+
+- gh 發現是 agent 在用時，`gh pr view`、`gh api` 等會在 stderr 多印一段 `hint: … gh event listen …`，而 agent 的 shell 工具會把 stderr 併進輸出：曾被當成 PR 內文寫回 GitHub，也曾被當成網址傳給下一個指令。輸出要存起來、解析或寫回時加 `2>/dev/null`，或用 `env -u AI_AGENT -u CLAUDECODE gh …`（看得到錯誤、沒有提示）。
+- 不用短 `timeout` 砍 gh，也不砍 `git fetch`／`push`：登入憑證會過期、由 gh 自動更新，更新到一半被砍可能要使用者重新登入。
 
 ## 不要做
 
